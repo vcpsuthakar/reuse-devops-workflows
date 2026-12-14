@@ -1,0 +1,69 @@
+# CI onboarding catalog.
+# The ci-onboarding agent reads this file at the same tag as the reusable workflows (for example @v1).
+# For each technology it says how to recognise it, which reusable workflows to call, and where each
+# parameter value comes from. Input names and required flags come from the workflows themselves
+# (on.workflow_call.inputs); every parameter listed here must be an input of the workflow it is passed to.
+#
+# Value sources (one per parameter):
+#   value: <text>                      a fixed value
+#   lockfile: {<file>: <value>, ...}   the value for the first of these files found next to the project file
+#   text: <file>, major: true          the file's content; with major, only the major version number
+#   json: <file>, path: <a.b.c>        a field of a JSON file; with major, only the major version number
+#   xml: <file>, path: <a.b.c>         an element of an XML file
+#   repo: <pattern>                    built from {owner} and {repo} of the repository being onboarded
+#   first: [<source>, ...]             the first source that gives a value
+# A parameter with no value found goes under "Needs input" in the pull request. Never guess it.
+version: 1
+
+# Checked in this order. The first technology whose detect rules all match wins.
+technologies:
+  - id: react-native
+    supported: false
+    reason: No reusable workflow for React Native yet. Ask the DevOps platform team.
+    detect:
+      - file: package.json
+        has-dependency: [react-native]
+
+  - id: react
+    detect:
+      - file: package.json
+        has-dependency: [react, react-dom]
+      - one-of-files: [package-lock.json, pnpm-lock.yaml, yarn.lock]
+    build-workflow: ci-build.yml
+    release-workflow: c-release.yml
+    parameters:
+      technology: { value: react }
+      package-manager: { lockfile: { pnpm-lock.yaml: pnpm, yarn.lock: yarn, package-lock.json: npm } }
+      node-version:
+        first:
+          - { text: .nvmrc, major: true }
+          - { json: package.json, path: engines.node, major: true }
+      app-name: { json: package.json, path: name }
+      sonar-project-key: { repo: "{owner}_{repo}" }
+
+  - id: npm
+    detect:
+      - file: package.json
+      - one-of-files: [package-lock.json, pnpm-lock.yaml, yarn.lock]
+    build-workflow: ci-build.yml
+    release-workflow: c-release.yml
+    parameters:
+      technology: { value: npm }
+      package-manager: { lockfile: { pnpm-lock.yaml: pnpm, yarn.lock: yarn, package-lock.json: npm } }
+      node-version:
+        first:
+          - { text: .nvmrc, major: true }
+          - { json: package.json, path: engines.node, major: true }
+      app-name: { json: package.json, path: name }
+      sonar-project-key: { repo: "{owner}_{repo}" }
+
+  # To add a technology, copy this shape. Use the real input names of its reusable workflows.
+  # - id: maven
+  #   detect:
+  #     - file: pom.xml
+  #   build-workflow: maven-ci-build.yml
+  #   release-workflow: maven-release.yml
+  #   parameters:
+  #     app-name: { xml: pom.xml, path: project.artifactId }
+  #     java-version: { xml: pom.xml, path: project.properties.java.version }
+  #     sonar-project-key: { repo: "{owner}_{repo}" }
