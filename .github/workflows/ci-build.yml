@@ -1,0 +1,129 @@
+name: CI Build (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      technology:
+        description: "Application technology. Supported in this test setup: npm, react"
+        required: true
+        type: string
+      package-manager:
+        description: "Package manager: npm, pnpm or yarn. Must match the lockfile in the repository"
+        required: false
+        type: string
+        default: npm
+      node-version:
+        description: "Node.js major version, for example 20. Must be 18 or later"
+        required: true
+        type: string
+      app-name:
+        description: "Application name. Must equal the name field in package.json"
+        required: true
+        type: string
+      sonar-project-key:
+        description: "SonarQube project key. Must be <owner>_<repository>"
+        required: true
+        type: string
+      working-directory:
+        description: "Folder that contains package.json"
+        required: false
+        type: string
+        default: "."
+      run-lint:
+        description: "Run the lint script if package.json has one"
+        required: false
+        type: boolean
+        default: true
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        required: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      PM: ${{ inputs.package-manager }}
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # shortcut: same check is copied in c-release.yml; move to a shared action once the owner is fixed
+      - name: Validate inputs
+        env:
+          TECHNOLOGY: ${{ inputs.technology }}
+          NODE_VERSION: ${{ inputs.node-version }}
+          APP_NAME: ${{ inputs.app-name }}
+          SONAR_KEY: ${{ inputs.sonar-project-key }}
+          EXPECTED_SONAR_KEY: ${{ github.repository_owner }}_${{ github.event.repository.name }}
+        run: |
+          errors=0
+          fail() { echo "::error::Invalid input: $1"; errors=$((errors+1)); }
+          if [ ! -f package.json ]; then
+            echo "::error::Invalid input: working-directory: no package.json in '$PWD'"; exit 1
+          fi
+          has_react=$(node -p "const p=require('./package.json'); const d={...p.dependencies,...p.devDependencies}; d['react-native']?'native':(d.react&&d['react-dom'])?'yes':'no'")
+          case "$TECHNOLOGY" in
+            npm)   [ "$has_react" != yes ] || fail "technology: package.json uses react, so technology must be react" ;;
+            react) [ "$has_react" = yes ] || fail "technology: package.json has no react and react-dom, so technology must be npm" ;;
+            *)     fail "technology: '$TECHNOLOGY' is not supported. Use npm or react" ;;
+          esac
+          [ "$has_react" != native ] || fail "technology: react-native is not supported"
+          case "$PM" in
+            npm)  lock=package-lock.json ;;
+            pnpm) lock=pnpm-lock.yaml ;;
+            yarn) lock=yarn.lock ;;
+            *)    lock=""; fail "package-manager: '$PM' is not supported. Use npm, pnpm or yarn" ;;
+          esac
+          if [ -n "$lock" ] && [ ! -f "$lock" ]; then fail "package-manager: '$PM' needs $lock, which is not in the repository"; fi
+          if ! [[ "$NODE_VERSION" =~ ^[0-9]+$ ]] || [ "$NODE_VERSION" -lt 18 ]; then
+            fail "node-version: '$NODE_VERSION' must be a major version of 18 or later, for example 20"
+          fi
+          name=$(node -p "require('./package.json').name")
+          [ "$APP_NAME" = "$name" ] || fail "app-name: '$APP_NAME' must equal the name in package.json ('$name')"
+          if [ -n "${SONAR_KEY+x}" ] && [ "$SONAR_KEY" != "$EXPECTED_SONAR_KEY" ]; then
+            fail "sonar-project-key: '$SONAR_KEY' must be '$EXPECTED_SONAR_KEY'"
+          fi
+          [ "$errors" -eq 0 ]
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install dependencies
+        run: |
+          case "$PM" in
+            npm)  npm ci ;;
+            pnpm) corepack enable && pnpm install --frozen-lockfile ;;
+            yarn) corepack enable && yarn install --frozen-lockfile ;;
+          esac
+
+      - name: Lint
+        if: ${{ inputs.run-lint }}
+        run: |
+          if node -e "process.exit(require('./package.json').scripts?.lint ? 0 : 1)"; then "$PM" run lint; else echo "No lint script, skipped"; fi
+
+      - name: Test
+        run: |
+          if node -e "process.exit(require('./package.json').scripts?.test ? 0 : 1)"; then "$PM" run test; else echo "No test script, skipped"; fi
+
+      - name: Build
+        run: |
+          if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then "$PM" run build; else echo "No build script, skipped"; fi
+
+      - name: SonarQube analysis
+        if: ${{ env.SONAR_TOKEN != '' }}
+        uses: SonarSource/sonarqube-scan-action@v5
+        with:
+          projectBaseDir: ${{ inputs.working-directory }}
+          args: -Dsonar.projectKey=${{ inputs.sonar-project-key }}
+
+      - name: SonarQube skipped
+        if: ${{ env.SONAR_TOKEN == '' }}
+        run: echo "::notice::SonarQube skipped. Add the SONAR_TOKEN and SONAR_HOST_URL secrets to run it."

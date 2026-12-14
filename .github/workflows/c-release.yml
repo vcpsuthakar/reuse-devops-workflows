@@ -1,0 +1,122 @@
+name: CI Release (reusable)
+
+# The caller must grant `permissions: contents: write` so this workflow can publish a release.
+on:
+  workflow_call:
+    inputs:
+      technology:
+        description: "Application technology. Supported in this test setup: npm, react"
+        required: true
+        type: string
+      package-manager:
+        description: "Package manager: npm, pnpm or yarn. Must match the lockfile in the repository"
+        required: false
+        type: string
+        default: npm
+      node-version:
+        description: "Node.js major version, for example 20. Must be 18 or later"
+        required: true
+        type: string
+      app-name:
+        description: "Application name. Must equal the name field in package.json"
+        required: true
+        type: string
+      working-directory:
+        description: "Folder that contains package.json"
+        required: false
+        type: string
+        default: "."
+      dry-run:
+        description: "Build and package only. Do not publish"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      PM: ${{ inputs.package-manager }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # shortcut: copied from ci-build.yml (without the Sonar check); keep both in step
+      - name: Validate inputs
+        env:
+          TECHNOLOGY: ${{ inputs.technology }}
+          NODE_VERSION: ${{ inputs.node-version }}
+          APP_NAME: ${{ inputs.app-name }}
+        run: |
+          errors=0
+          fail() { echo "::error::Invalid input: $1"; errors=$((errors+1)); }
+          if [ ! -f package.json ]; then
+            echo "::error::Invalid input: working-directory: no package.json in '$PWD'"; exit 1
+          fi
+          has_react=$(node -p "const p=require('./package.json'); const d={...p.dependencies,...p.devDependencies}; d['react-native']?'native':(d.react&&d['react-dom'])?'yes':'no'")
+          case "$TECHNOLOGY" in
+            npm)   [ "$has_react" != yes ] || fail "technology: package.json uses react, so technology must be react" ;;
+            react) [ "$has_react" = yes ] || fail "technology: package.json has no react and react-dom, so technology must be npm" ;;
+            *)     fail "technology: '$TECHNOLOGY' is not supported. Use npm or react" ;;
+          esac
+          [ "$has_react" != native ] || fail "technology: react-native is not supported"
+          case "$PM" in
+            npm)  lock=package-lock.json ;;
+            pnpm) lock=pnpm-lock.yaml ;;
+            yarn) lock=yarn.lock ;;
+            *)    lock=""; fail "package-manager: '$PM' is not supported. Use npm, pnpm or yarn" ;;
+          esac
+          if [ -n "$lock" ] && [ ! -f "$lock" ]; then fail "package-manager: '$PM' needs $lock, which is not in the repository"; fi
+          if ! [[ "$NODE_VERSION" =~ ^[0-9]+$ ]] || [ "$NODE_VERSION" -lt 18 ]; then
+            fail "node-version: '$NODE_VERSION' must be a major version of 18 or later, for example 20"
+          fi
+          name=$(node -p "require('./package.json').name")
+          [ "$APP_NAME" = "$name" ] || fail "app-name: '$APP_NAME' must equal the name in package.json ('$name')"
+          [ "$errors" -eq 0 ]
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+
+      - name: Install dependencies
+        run: |
+          case "$PM" in
+            npm)  npm ci ;;
+            pnpm) corepack enable && pnpm install --frozen-lockfile ;;
+            yarn) corepack enable && yarn install --frozen-lockfile ;;
+          esac
+
+      - name: Build
+        run: |
+          if node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then "$PM" run build; else echo "No build script, skipped"; fi
+
+      - name: Package
+        id: package
+        run: echo "file=$(npm pack --silent | tail -n 1)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.app-name }}-package
+          path: ${{ inputs.working-directory }}/${{ steps.package.outputs.file }}
+
+      # shortcut: publishes a GitHub release as a stand-in for Nexus; swap for the Nexus upload in the real setup
+      - name: Publish
+        if: ${{ !inputs.dry-run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_NAME: ${{ inputs.app-name }}
+          FILE: ${{ steps.package.outputs.file }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="$APP_NAME-v$version-build.$GITHUB_RUN_NUMBER"
+          if ! gh release create "$tag" "$FILE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$tag" --notes "Built by CI Release run $GITHUB_RUN_ID"; then
+            echo "::error::Publish failed: could not create release $tag. Check that the calling workflow grants permissions: contents: write"
+            exit 1
+          fi
+
+      - name: Dry run
+        if: ${{ inputs.dry-run }}
+        run: echo "::notice::Dry run. Built and packaged ${{ steps.package.outputs.file }}, nothing published."
